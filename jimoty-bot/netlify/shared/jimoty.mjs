@@ -1,11 +1,13 @@
 import * as cheerio from "cheerio";
 import { getStore } from "@netlify/blobs";
-import { QUERIES, EXCLUDE, GOOD_WORDS, BROAD, MAX_SEND_PER_RUN } from "./config.mjs";
+import { QUERIES, EXCLUDE, GOOD_WORDS, BROAD, MAX_SEND_PER_RUN, DEDUP_TITULO_DIAS } from "./config.mjs";
 
 const AREA = process.env.AREA || "all"; // ej: "aichi", "tokyo", "osaka"
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TIME_BUDGET_MS = 22000; // las funciones programadas de Netlify cortan a los ~30 s
+const FETCH_BUDGET_MS = 12000; // tiempo máximo para buscar antes de pasar a enviar
+const LOCK_MS = 4 * 60 * 1000; // si otra vuelta empezó hace menos de esto, se espera
 
 // Lee el precio de una publicación. Devuelve 0 (gratis), un número, o null (no visible).
 export function leerPrecio($, boxEl, text) {
@@ -94,6 +96,12 @@ async function telegram(text) {
   if (!res.ok) throw new Error(`Telegram ${res.status}: ${await res.text()}`);
 }
 
+// Clave para detectar la misma publicación subida otra vez (mismo título y precio)
+export function claveTitulo(x) {
+  const t = String(x.title || "").toLowerCase().replace(/[\s\u3000!！?？・、。,.\-~〜★☆※【】\[\]()（）「」]/g, "");
+  return t.length >= 10 ? `${t}|${x.price}` : null;
+}
+
 export function format(i) {
   const precio = i.price === 0 ? "GRATIS 🎁" : i.price != null ? `${i.price.toLocaleString()} 円` : "precio no visible";
   let nota = "";
@@ -109,12 +117,32 @@ export function format(i) {
 export async function run({ dry = false, force = false } = {}) {
   const t0 = Date.now();
   const store = getStore("jimoty-seen");
+
+  // Candado: si otra vuelta empezó hace pocos minutos, esta no corre (así no salen avisos dobles)
+  if (!dry && !force) {
+    const lock = await store.get("lock", { type: "json" });
+    if (lock && Date.now() - lock < LOCK_MS) return { saltada: "hay otra vuelta en curso" };
+    await store.setJSON("lock", Date.now());
+  }
+  try {
+    return await vuelta({ dry, force, t0, store });
+  } finally {
+    if (!dry && !force) await store.setJSON("lock", 0);
+  }
+}
+
+async function vuelta({ dry, force, t0, store }) {
   const stored = await store.get("ids", { type: "json" });
   const firstRun = !stored;
   const seen = new Set(stored || []);
   // La primera vez que se enciende el modo "todo" se guarda lo que ya hay en silencio
   // (si no, llegarían cientos de avisos de golpe).
   const silenciarTodo = BROAD.enabled && !firstRun && !(await store.get("broad-ready", { type: "json" }));
+
+  // Títulos ya avisados (para no repetir la misma publicación que alguien sube otra vez)
+  const titulos = (await store.get("titles", { type: "json" })) || {};
+  const limite = DEDUP_TITULO_DIAS * 86400000;
+  for (const k of Object.keys(titulos)) if (Date.now() - titulos[k] > limite) delete titulos[k];
 
   const tareas = QUERIES.map((q) => () => fetchList(q));
   if (BROAD.enabled) {
@@ -125,10 +153,11 @@ export async function run({ dry = false, force = false } = {}) {
 
   const found = [];
   const errors = [];
-  for (let i = 0; i < tareas.length; i += 3) {
-    const results = await Promise.allSettled(tareas.slice(i, i + 3).map((f) => f()));
+  for (let i = 0; i < tareas.length; i += 4) {
+    if (Date.now() - t0 > FETCH_BUDGET_MS) { errors.push("se acabó el tiempo de búsqueda; el resto va en la próxima vuelta"); break; }
+    const results = await Promise.allSettled(tareas.slice(i, i + 4).map((f) => f()));
     results.forEach((r) => (r.status === "fulfilled" ? found.push(...r.value) : errors.push(String(r.reason))));
-    await sleep(800);
+    await sleep(300);
   }
 
   // Si una publicación salió en una búsqueda por palabra y también en "todo", se queda la de la palabra
@@ -149,34 +178,45 @@ export async function run({ dry = false, force = false } = {}) {
     };
   }
 
-  if (silenciarTodo && !force) all.filter((x) => x.broad).forEach((x) => seen.add(x.id));
+  const recordarTitulo = (x) => {
+    const k = DEDUP_TITULO_DIAS > 0 ? claveTitulo(x) : null;
+    if (k && !titulos[k]) titulos[k] = Date.now();
+  };
+
+  // Primera vez (o primera vez con el modo "todo"): se guarda lo que ya hay, en silencio
+  if (firstRun && !force) all.forEach((x) => { seen.add(x.id); recordarTitulo(x); });
+  else if (silenciarTodo && !force) all.filter((x) => x.broad).forEach((x) => { seen.add(x.id); recordarTitulo(x); });
+
   const fresh = force ? all.slice(0, 3) : all.filter((x) => !seen.has(x.id));
   const enviados = new Set();
+  let repetidos = 0;
 
-  // Primera vez: guarda todo en silencio para no recibir cientos de avisos
   if (!firstRun || force) {
-    for (const item of fresh.slice(0, MAX_SEND_PER_RUN)) {
-      if (Date.now() - t0 > TIME_BUDGET_MS) break;
+    let intentos = 0;
+    for (const item of fresh) {
+      if (intentos >= MAX_SEND_PER_RUN || Date.now() - t0 > TIME_BUDGET_MS) break;
+      const k = DEDUP_TITULO_DIAS > 0 ? claveTitulo(item) : null;
+      if (k && titulos[k] && !force) { seen.add(item.id); repetidos++; continue; } // misma publicación subida otra vez
       try {
         await telegram(format(item));
-        enviados.add(item.id);
       } catch (e) {
         errors.push(String(e));
         break; // si Telegram falla, lo pendiente se reintenta en la próxima vuelta
       }
+      intentos++;
+      enviados.add(item.id);
+      seen.add(item.id);
+      if (k) titulos[k] = Date.now();
+      // Se guarda DE INMEDIATO lo ya enviado: si algo corta la función a la mitad, no se repite
+      await store.setJSON("ids", [...seen].slice(-6000));
     }
   }
 
-  // Solo se marca como visto lo que ya se avisó (y lo que ya estaba visto).
-  // Lo que no alcanzó a enviarse sigue pendiente para la próxima vuelta.
-  if (firstRun && !force) all.forEach((x) => seen.add(x.id));
-  else {
-    enviados.forEach((id) => seen.add(id));
-    if (force) fresh.forEach((x) => seen.add(x.id));
-  }
+  if (force) fresh.forEach((x) => seen.add(x.id));
   await store.setJSON("ids", [...seen].slice(-6000));
+  await store.setJSON("titles", titulos);
   if (BROAD.enabled && (firstRun || silenciarTodo)) await store.setJSON("broad-ready", true);
 
-  const pendientes = firstRun && !force ? 0 : fresh.filter((x) => !enviados.has(x.id)).length;
-  return { total: all.length, nuevos: firstRun && !force ? 0 : fresh.length, enviados: enviados.size, pendientes, primeraVez: firstRun, errors };
+  const pendientes = firstRun && !force ? 0 : fresh.filter((x) => !seen.has(x.id)).length;
+  return { total: all.length, nuevos: firstRun && !force ? 0 : fresh.length, enviados: enviados.size, repetidos, pendientes, primeraVez: firstRun, errors };
 }
