@@ -40,3 +40,7 @@ export const BROAD = {
 
 // Máximo de avisos a Telegram por vuelta (lo que sobre se manda en la siguiente vuelta, no se pierde)
 export const MAX_SEND_PER_RUN = 30;
+
+// Si alguien sube otra vez la misma publicación (mismo título y precio), no se vuelve a avisar
+// durante estos días. Pon 0 para apagar esto.
+export const DEDUP_TITULO_DIAS = 3;
