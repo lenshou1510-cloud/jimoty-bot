@@ -27,3 +27,16 @@ export const EXCLUDE = [
 
 // Palabras que indican que SÍ hay llave/papeles
 export const GOOD_WORDS = ["鍵あり", "鍵付", "キーあり", "書類あり", "車検証あり", "標識あり"];
+
+// ====== MODO "TODO" ======
+// Además de las búsquedas de arriba, el bot revisa TODAS las publicaciones nuevas de Jimoty
+// y avisa de las que sean GRATIS o cuesten hasta "maxPrice" yenes (20000 = 20 mil yenes).
+export const BROAD = {
+  enabled: true,          // false = apaga este modo
+  maxPrice: 20000,        // precio máximo en yenes (gratis siempre entra)
+  pages: 3,               // cuántas páginas de publicaciones nuevas revisar en cada vuelta
+  sections: ["sale"],     // "sale" = Jimoty "売ります・あげます". Puedes agregar "car" (autos)
+};
+
+// Máximo de avisos a Telegram por vuelta (lo que sobre se manda en la siguiente vuelta, no se pierde)
+export const MAX_SEND_PER_RUN = 30;
